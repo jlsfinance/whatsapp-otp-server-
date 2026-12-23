@@ -42,12 +42,13 @@ async function ensurePairingCode() {
     try {
       // Socket purana hai ya taiyaar nahi: taaza socket chalao taaki code ko
       // poori ~160 second ki khidki mile, phir code banao.
-      if (!sock || !qrSeen || socketAgeMs() > SOCKET_MAX_AGE_FOR_PAIR_MS) {
+      if (!sock || socketAgeMs() > SOCKET_MAX_AGE_FOR_PAIR_MS) {
         console.log('PAIRING ke liye taaza socket (purani umar sec:', Math.round(socketAgeMs() / 1000), ')');
         pairingCode = null; pairingAt = null;
         await startWhatsApp(true);
-        for (let i = 0; i < 40 && !qrSeen && !connected; i++) await sleep(500);
       }
+      // Taaza socket hai par QR abhi nahi aaya: restart mat karo, intezaar karo
+      for (let i = 0; i < 40 && !qrSeen && !connected; i++) await sleep(500);
       if (connected) return null;
       if (!sock || !qrSeen) { console.log('PAIRING_ERROR socket taiyaar nahi'); return null; }
       const mySock = sock;
