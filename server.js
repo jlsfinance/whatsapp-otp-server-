@@ -16,7 +16,7 @@ const PAIR_CODE_TTL_MS = 2 * 60 * 1000; // pairing code sirf 2 minute valid
 // ("couldn't link device"). Isliye code sirf taaze socket par banao.
 const SOCKET_MAX_AGE_FOR_PAIR_MS = 45 * 1000;
 let sock = null, connected = false, qrSeen = false, pairingCode = null, pairingAt = null;
-let sockStartedAt = 0, sockSeq = 0, starting = false;
+let sockStartedAt = 0, sockSeq = 0, starting = false, lastCloseCode = null, lastQrAt = null, credsRegistered = false;
 let pairingPromise = null; // ek samay par ek hi code bane, warna pehla code bekaar ho jayega
 
 function pairingAgeMs() {
@@ -147,19 +147,19 @@ async function startWhatsApp(forceFresh = false) {
       printQRInTerminal: false,
       markOnlineOnConnect: false,
     });
-    sock = mySock;
+    sock = mySock; credsRegistered = !!state.creds.registered;
     sockStartedAt = Date.now();
     mySock.ev.on('creds.update', saveCreds);
     mySock.ev.on('connection.update', async (u) => {
       if (mySeq !== sockSeq) return; // purana socket, ignore
-      if (u.qr) qrSeen = true; // code sirf maangne par banta hai, har QR par nahi (churn se code bekaar hota hai)
+      if (u.qr) { qrSeen = true; lastQrAt = new Date().toISOString(); } // code sirf maangne par banta hai, har QR par nahi (churn se code bekaar hota hai)
       if (u.isNewLogin) console.log('PAIRING_ATTEMPT new login');
       if (u.connection === 'open') { connected = true; pairingCode = null; pairingAt = null; console.log('CONNECTED as', mySock.user?.id); }
       if (u.connection === 'close') {
         connected = false;
         // Band socket ka code bekaar hai — cache se kabhi mat do
         pairingCode = null; pairingAt = null; qrSeen = false;
-        const code = u.lastDisconnect?.error?.output?.statusCode;
+        const code = u.lastDisconnect?.error?.output?.statusCode; lastCloseCode = code || null;
         console.log('CLOSED code', code, 'socket umar sec:', Math.round(socketAgeMs() / 1000));
         if (code === DisconnectReason.loggedOut) {
           console.log('Logged out — session saaf karke dobara pairing lagegi');
@@ -189,7 +189,7 @@ function pairCodeRateLimited(req) {
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt });
+  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered });
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
   // 2 minute me expire ho jata hai, aur connected hone ke baad ye rasta band hai.
   if (url.pathname === '/pair-code' && req.method === 'GET') {
@@ -208,7 +208,7 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     if (url.pathname === '/status') return send(res, 200, { connected, user: sock?.user?.id || null, db: !!pool });
-    if (url.pathname === '/pair-status') return send(res, 200, { connected, pairingCode: freshPairingCode(), pairingAt });
+    if (url.pathname === '/pair-status') return send(res, 200, { connected, pairingCode: freshPairingCode(), pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered });
     if (url.pathname === '/pair' && req.method === 'POST') {
       const phone = String(body.phone || '').replace(/\D/g, '');
       if (!/^\d{10,15}$/.test(phone)) return send(res, 400, { error: 'phone digits with country code' });
