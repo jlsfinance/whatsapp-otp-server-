@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: syncora-wa-otp
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: WA_PHONE
+        sync: false
+      - key: SELF_PING_URL
+        sync: false

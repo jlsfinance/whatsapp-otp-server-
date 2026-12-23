@@ -1,0 +1,1 @@
+{"dependencies":{"@whiskeysockets/baileys":"^7.3.0","pg":"^8.23.1","pino":"^10.4.0"},"engines":{"node":">=20"},"main":"server.js","name":"whatsapp-otp-server","scripts":{"start":"node server.js"},"version":"1.0.0"}
