@@ -77,6 +77,7 @@ async function ensurePairingCode() {
       if (!sock || !qrSeen) { console.log('PAIRING_ERROR socket taiyaar nahi'); return null; }
       const mySock = sock;
       const code = await mySock.requestPairingCode(currentWaPhone());
+      await flushWrites(); // creds.me/pairingCode DB me pakka, tabhi code do
       if (sock !== mySock) { console.log('PAIRING_ERROR socket beech me badal gaya'); return null; }
       pairingCode = code?.match(/.{1,4}/g)?.join('-') || code;
       pairingAt = new Date().toISOString();
@@ -108,8 +109,7 @@ function enqueueWrite(fn) {
   writeQueue = run.catch(() => {});
   return run;
 }
-async function kvSetRaw(key, value) {
-  const s = JSON.stringify(value, BufferJSON.replacer);
+async function kvSetRaw(key, s) {
   if (!pool) { mem.set(key, s); return; }
   let lastErr;
   for (let i = 0; i < 3; i++) {
@@ -123,7 +123,20 @@ async function kvSetRaw(key, value) {
   console.log('KV_SAVE_FAIL', key, lastErr && lastErr.message);
   throw lastErr;
 }
-function kvSet(key, value) { return enqueueWrite(() => kvSetRaw(key, value)); }
+// Snapshot abhi lo: creds object baad me mutate hota hai, queue me padi write
+// execution ke samay kuch aur hi save kar sakti thi.
+function kvSet(key, value) { const s = JSON.stringify(value, BufferJSON.replacer); return enqueueWrite(() => kvSetRaw(key, s)); }
+// Delete bhi queue se hi: seedha DELETE queue me padi purani writes se pehle
+// chal jata tha, phir purani write aadhi pairing ke creds/keys wapas la deti
+// thi — taaze creds ke saath purani keys, aur phone code reject kar deta tha.
+function kvDeleteAll(keepBackup) {
+  return enqueueWrite(async () => {
+    if (!pool) { const keep = mem.get('__wa_phone'); const bk = keepBackup ? mem.get('creds-backup') : null; mem.clear(); if (keep) mem.set('__wa_phone', keep); if (bk) mem.set('creds-backup', bk); return; }
+    if (keepBackup) await pool.query("DELETE FROM wa_auth WHERE key <> 'creds-backup'");
+    else await pool.query('DELETE FROM wa_auth');
+  });
+}
+let authGeneration = 0; // purane socket ki late writes nayi session na bigaadein
 function kvDel(key) {
   return enqueueWrite(async () => {
     if (!pool) { mem.delete(key); return; }
@@ -153,6 +166,7 @@ async function saveWaPhoneOverride(phone){
   else mem.set('__wa_phone', phone);
 }
 async function usePostgresAuthState() {
+  const myGen = ++authGeneration;
   if (pool) await pool.query(
     'CREATE TABLE IF NOT EXISTS wa_auth(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())');
   let creds = (await kvGet('creds')) || initAuthCreds();
@@ -169,8 +183,7 @@ async function usePostgresAuthState() {
       // Pairing safal hote hi Baileys registered=true kar deta hai, isliye
       // asal linked session is safaai me kabhi nahi aayega.
       console.log('Aadhi pairing ke creds saaf, taaze creds');
-      if (pool) await pool.query("DELETE FROM wa_auth WHERE key <> 'creds-backup'");
-      else { const keep = mem.get('__wa_phone'); mem.clear(); if (keep) mem.set('__wa_phone', keep); }
+      await kvDeleteAll(true);
       creds = initAuthCreds();
       await kvSet('creds', creds);
     }
@@ -189,6 +202,7 @@ async function usePostgresAuthState() {
           return out;
         },
         set: async (data) => {
+          if (myGen !== authGeneration) return; // purana socket, iski keys nayi session ki nahi hain
           for (const type of Object.keys(data)) {
             for (const id of Object.keys(data[type])) {
               const v = data[type][id];
@@ -199,6 +213,7 @@ async function usePostgresAuthState() {
       },
     },
     saveCreds: async () => {
+      if (myGen !== authGeneration) return; // purane socket ke aadhe creds taazi session par na chadhein
       await kvSet('creds', creds);
       // Registered session ki alag copy: main creds kabhi kharab/adhure ho
       // jayein to yahi se wapas aayega, dobara pairing nahi lagegi.
@@ -214,6 +229,7 @@ async function startWhatsApp(forceFresh = false) {
   try {
     const mySeq = ++sockSeq;
     if (sock) { try { sock.end(undefined); } catch {} }
+    await flushWrites(); // purane socket ki pending creds pehle DB me, tabhi safaai/load sahi hoga
     qrSeen = false; pairingCode = null; pairingAt = null;
     let { state, saveCreds } = await usePostgresAuthState();
     // Pairing aadhi reh gayi ho to creds.me/pairingCode DB me save ho jate hain.
@@ -260,10 +276,14 @@ async function startWhatsApp(forceFresh = false) {
           if (pool) {
             await pool.query('CREATE TABLE IF NOT EXISTS wa_auth_backup(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())').catch(() => {});
             await pool.query('INSERT INTO wa_auth_backup SELECT key,value,now() FROM wa_auth ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()').catch(() => {});
-            await pool.query('DELETE FROM wa_auth');
-          } else mem.clear();
+            authGeneration++; await kvDeleteAll(false);
+          } else { authGeneration++; await kvDeleteAll(false); }
         }
-        setTimeout(() => { if (mySeq === sockSeq) startWhatsApp(); }, 2000);
+        // Bina jude socket baar-baar restart karne se pairing churn/rate-limit
+        // badhta hai. Registered session turant, unregistered dheere restart ho;
+        // code maangne par ensurePairingCode taaza socket khud bana lega.
+        const restartDelay = state.creds.registered ? 2000 : 30000;
+        setTimeout(() => { if (mySeq === sockSeq) startWhatsApp(); }, restartDelay);
       }
     });
   } finally { starting = false; }
@@ -385,7 +405,7 @@ const server = http.createServer(async (req, res) => {
       if (!/^\d{11,15}$/.test(phone)) return send(res, 400, { error: 'Sahi number daalo, 10 ank wala' });
       await saveWaPhoneOverride(phone);
       connected=false; pairingCode=null; pairingAt=null;
-      if (pool) await pool.query('DELETE FROM wa_auth'); else { const keep=mem.get('__wa_phone'); mem.clear(); if(keep) mem.set('__wa_phone',keep); }
+      authGeneration++; await kvDeleteAll(false);
       if(process.env.WA_DISABLED!=='1') setTimeout(()=>startWhatsApp(true).catch(e=>console.log('restart fail',e.message)), 300);
       return send(res, 200, { ok:true, waPhone: phone, note:'Number badal gaya. Ab naya pairing code nikalo.' });
     }
