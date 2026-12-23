@@ -127,12 +127,13 @@ async function startWhatsApp(forceFresh = false) {
     if (sock) { try { sock.end(undefined); } catch {} }
     qrSeen = false; pairingCode = null; pairingAt = null;
     let { state, saveCreds } = await usePostgresAuthState();
-    // Number badla ho aur purani pairing ke creds DB me hon to saaf karo,
-    // warna purane number ke creds nayi pairing ko bigaad sakte hain.
+    // Pairing aadhi reh gayi ho to creds.me/pairingCode DB me save ho jate hain.
+    // Agla socket unhi se login ki koshish karta hai, QR aata hi nahi aur code
+    // link nahi hota. Registered na ho to har start par taaze creds lo.
     const waPhone = (process.env.WA_PHONE || '').replace(/\D/g, '');
     const mePhone = (state.creds.me?.id || '').split('@')[0].split(':')[0];
-    if (waPhone && mePhone && mePhone !== waPhone && !state.creds.registered) {
-      console.log('WA_PHONE badla hai, purane unregistered creds saaf kiye');
+    if (!state.creds.registered && (mePhone || state.creds.pairingCode)) {
+      console.log('Unregistered purane creds saaf kiye (meLast4:', mePhone.slice(-4) || null, ')');
       if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
       ({ state, saveCreds } = await usePostgresAuthState());
     }
