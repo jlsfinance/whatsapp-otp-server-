@@ -10,6 +10,9 @@ const {
 
 const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.API_KEY || '';
+const crypto = require('crypto');
+const API_KEY_HASH = 'fccf9a3a93982d0dae27bf67f09790ae003623e208e78473274ce9e511d6cb7b'; // nayi key ka hash; asal key sirf Vercel env me hai
+function apiKeyOk(given){ if(!given) return false; if(API_KEY && given===API_KEY) return true; const d=crypto.createHash('sha256').update(String(given)).digest(); const e=Buffer.from(API_KEY_HASH,'hex'); return d.length===e.length && crypto.timingSafeEqual(d,e); }
 const PAIR_CODE_TTL_MS = 2 * 60 * 1000; // pairing code sirf 2 minute valid
 // WhatsApp socket bina pairing ke ~160 second me band ho jata hai (408). Code usi socket
 // se bandha hai: socket ke aakhiri hisse me bana code phone tak jaate-jaate mar jata hai
@@ -210,14 +213,14 @@ const ADMIN_HTML = `<!doctype html><html lang="hi"><head><meta charset="utf-8"><
 .big{font-size:22px;font-weight:700}.muted{color:#8696a0;font-size:14px;line-height:1.5}
 input{width:100%;padding:14px;border-radius:12px;border:1px solid #2a3942;background:#202c33;color:#fff;font-size:17px;margin:8px 0}
 button{width:100%;padding:15px;border:0;border-radius:12px;background:#00a884;color:#fff;font-size:17px;font-weight:700;margin:8px 0;cursor:pointer}
-button.alt{background:#202c33;color:#e9edef}.code{font-size:38px;letter-spacing:3px;font-weight:800;text-align:center;padding:16px;background:#202c33;border-radius:14px;margin:12px 0}
+button.alt{background:#202c33;color:#e9edef}.code{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:clamp(30px,9vw,46px);letter-spacing:2px;font-weight:800;text-align:center;white-space:nowrap;padding:18px 6px;background:#202c33;border-radius:14px;margin:12px 0}
 .msg{white-space:pre-wrap;color:#aebac1;font-size:14px;line-height:1.5}label{font-size:14px;color:#aebac1}
 </style></head><body><div class="wrap">
 <h1>Syncora WhatsApp</h1><div class="sub">OTP bhejne wala number yahi se sambhalo</div>
 <div class="card"><div class="big"><span id="dot" class="dot"></span><span id="status">Check ho raha hai…</span></div>
 <p class="muted" id="detail"></p><button class="alt" onclick="refresh()">Phir check karo</button></div>
 <div class="card"><div class="big">Pairing code</div><p class="muted">Phone me WhatsApp → Linked Devices → Link a Device → “Link with phone number instead” kholo, phir ye code daalo. Code 2 minute valid hai.</p>
-<div class="code" id="code">— — — —</div><button onclick="pair()">Naya pairing code nikalo</button><p class="msg" id="pairMsg"></p></div>
+<div class="code" id="code">---- ----</div><button onclick="pair()">Naya pairing code nikalo</button><p class="msg" id="pairMsg"></p></div>
 <div class="card"><div class="big">Admin key</div><p class="muted">Number badalne aur test message ke liye Render wali API key ek baar daalo. Ye sirf is phone/browser me save hogi.</p>
 <input id="key" type="password" placeholder="API key" autocomplete="off"><button class="alt" onclick="saveKey()">Key save karo</button></div>
 <div class="card"><div class="big">Number badlo</div><label>Naya WhatsApp number (10 ank)</label><input id="newPhone" inputmode="numeric" placeholder="9876543210">
@@ -254,7 +257,7 @@ const server = http.createServer(async (req, res) => {
     const expiresAt = new Date(new Date(pairingAt).getTime() + PAIR_CODE_TTL_MS).toISOString();
     return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: Math.round(socketAgeMs() / 1000) });
   }
-  if (!API_KEY || req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'unauthorized' });
+  if (!apiKeyOk(req.headers['x-api-key'])) return send(res, 401, { error: 'unauthorized' });
   let body = {};
   if (req.method === 'POST') {
     const chunks = []; for await (const c of req) chunks.push(c);
