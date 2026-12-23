@@ -16,7 +16,7 @@ const PAIR_CODE_TTL_MS = 2 * 60 * 1000; // pairing code sirf 2 minute valid
 // ("couldn't link device"). Isliye code sirf taaze socket par banao.
 const SOCKET_MAX_AGE_FOR_PAIR_MS = 45 * 1000;
 let sock = null, connected = false, qrSeen = false, pairingCode = null, pairingAt = null;
-let sockStartedAt = 0, sockSeq = 0, starting = false, lastCloseCode = null, lastQrAt = null, credsRegistered = false;
+let sockStartedAt = 0, sockSeq = 0, starting = false, lastCloseCode = null, lastQrAt = null, credsRegistered = false, lastPairingError = null;
 let pairingPromise = null; // ek samay par ek hi code bane, warna pehla code bekaar ho jayega
 
 function pairingAgeMs() {
@@ -58,7 +58,7 @@ async function ensurePairingCode() {
       pairingAt = new Date().toISOString();
       console.log('PAIRING_CODE taiyaar hai (GET /pair-code), socket umar sec:', Math.round(socketAgeMs() / 1000));
       return pairingCode;
-    } catch (e) { console.log('PAIRING_ERROR', e.message); return null; }
+    } catch (e) { lastPairingError = e.message; console.log('PAIRING_ERROR', e.message); return null; }
     finally { pairingPromise = null; }
   })();
   return pairingPromise;
@@ -189,7 +189,7 @@ function pairCodeRateLimited(req) {
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered });
+  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
   // 2 minute me expire ho jata hai, aur connected hone ke baad ye rasta band hai.
   if (url.pathname === '/pair-code' && req.method === 'GET') {
@@ -208,7 +208,7 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     if (url.pathname === '/status') return send(res, 200, { connected, user: sock?.user?.id || null, db: !!pool });
-    if (url.pathname === '/pair-status') return send(res, 200, { connected, pairingCode: freshPairingCode(), pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered });
+    if (url.pathname === '/pair-status') return send(res, 200, { connected, pairingCode: freshPairingCode(), pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
     if (url.pathname === '/pair' && req.method === 'POST') {
       const phone = String(body.phone || '').replace(/\D/g, '');
       if (!/^\d{10,15}$/.test(phone)) return send(res, 400, { error: 'phone digits with country code' });
