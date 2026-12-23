@@ -11,17 +11,24 @@ const {
 const PORT = process.env.PORT || 10000;
 const API_KEY = process.env.API_KEY || '';
 const PAIR_CODE_TTL_MS = 2 * 60 * 1000; // pairing code sirf 2 minute valid
+// WhatsApp socket bina pairing ke ~160 second me band ho jata hai (408). Code usi socket
+// se bandha hai: socket ke aakhiri hisse me bana code phone tak jaate-jaate mar jata hai
+// ("couldn't link device"). Isliye code sirf taaze socket par banao.
+const SOCKET_MAX_AGE_FOR_PAIR_MS = 45 * 1000;
 let sock = null, connected = false, qrSeen = false, pairingCode = null, pairingAt = null;
+let sockStartedAt = 0, sockSeq = 0, starting = false;
 let pairingPromise = null; // ek samay par ek hi code bane, warna pehla code bekaar ho jayega
 
 function pairingAgeMs() {
   return pairingAt ? Date.now() - new Date(pairingAt).getTime() : Infinity;
 }
+function socketAgeMs() { return sockStartedAt ? Date.now() - sockStartedAt : Infinity; }
 function freshPairingCode() {
   if (connected || !pairingCode) return null;
   if (pairingAgeMs() > PAIR_CODE_TTL_MS) { pairingCode = null; pairingAt = null; return null; }
   return pairingCode;
 }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Fresh code ho to wahi do; expire ho gaya ho aur socket taiyaar ho to naya banao.
 // Code WA_PHONE wale number se bandha hota hai — use sirf usi number ka WhatsApp accept kar sakta hai,
 // isliye /pair-code bina API key ke dena surakshit hai. Connected hote hi ye band ho jata hai.
@@ -29,14 +36,26 @@ async function ensurePairingCode() {
   if (connected) { pairingCode = null; pairingAt = null; return null; }
   const fresh = freshPairingCode();
   if (fresh) return fresh;
-  if (!sock || !qrSeen || !process.env.WA_PHONE) return null;
+  if (!process.env.WA_PHONE || process.env.WA_DISABLED === '1') return null;
   if (pairingPromise) return pairingPromise;
   pairingPromise = (async () => {
     try {
-      const code = await sock.requestPairingCode(process.env.WA_PHONE.replace(/\D/g, ''));
+      // Socket purana hai ya taiyaar nahi: taaza socket chalao taaki code ko
+      // poori ~160 second ki khidki mile, phir code banao.
+      if (!sock || !qrSeen || socketAgeMs() > SOCKET_MAX_AGE_FOR_PAIR_MS) {
+        console.log('PAIRING ke liye taaza socket (purani umar sec:', Math.round(socketAgeMs() / 1000), ')');
+        pairingCode = null; pairingAt = null;
+        await startWhatsApp(true);
+        for (let i = 0; i < 40 && !qrSeen && !connected; i++) await sleep(500);
+      }
+      if (connected) return null;
+      if (!sock || !qrSeen) { console.log('PAIRING_ERROR socket taiyaar nahi'); return null; }
+      const mySock = sock;
+      const code = await mySock.requestPairingCode(process.env.WA_PHONE.replace(/\D/g, ''));
+      if (sock !== mySock) { console.log('PAIRING_ERROR socket beech me badal gaya'); return null; }
       pairingCode = code?.match(/.{1,4}/g)?.join('-') || code;
       pairingAt = new Date().toISOString();
-      console.log('PAIRING_CODE taiyaar hai (GET /pair-code, 2 minute valid)');
+      console.log('PAIRING_CODE taiyaar hai (GET /pair-code), socket umar sec:', Math.round(socketAgeMs() / 1000));
       return pairingCode;
     } catch (e) { console.log('PAIRING_ERROR', e.message); return null; }
     finally { pairingPromise = null; }
@@ -99,41 +118,55 @@ async function usePostgresAuthState() {
 }
 
 // ---------- WhatsApp ----------
-async function startWhatsApp() {
-  const { state, saveCreds } = await usePostgresAuthState();
-  const { version } = await fetchLatestBaileysVersion();
-  console.log(new Date().toISOString(), 'WA version', version.join('.'), 'registered:', state.creds.registered, 'db:', !!pool);
-  sock = makeWASocket({
-    version,
-    auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
-    logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
-    browser: Browsers.ubuntu('Chrome'),
-    printQRInTerminal: false,
-    markOnlineOnConnect: false,
-  });
-  sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', async (u) => {
-    if (u.qr) {
-      qrSeen = true;
-      // WA_PHONE set ho aur registered na ho to pairing code apne-aap;
-      // purana code 2 minute se purana ho to ensurePairingCode naya bana dega
-      if (!state.creds.registered && process.env.WA_PHONE) await ensurePairingCode();
+async function startWhatsApp(forceFresh = false) {
+  if (starting) { for (let i = 0; i < 40 && starting; i++) await sleep(500); if (!forceFresh) return; }
+  starting = true;
+  try {
+    const mySeq = ++sockSeq;
+    if (sock) { try { sock.end(undefined); } catch {} }
+    qrSeen = false; pairingCode = null; pairingAt = null;
+    let { state, saveCreds } = await usePostgresAuthState();
+    // Number badla ho aur purani pairing ke creds DB me hon to saaf karo,
+    // warna purane number ke creds nayi pairing ko bigaad sakte hain.
+    const waPhone = (process.env.WA_PHONE || '').replace(/\D/g, '');
+    const mePhone = (state.creds.me?.id || '').split('@')[0].split(':')[0];
+    if (waPhone && mePhone && mePhone !== waPhone && !state.creds.registered) {
+      console.log('WA_PHONE badla hai, purane unregistered creds saaf kiye');
+      if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
+      ({ state, saveCreds } = await usePostgresAuthState());
     }
-    if (u.connection === 'open') { connected = true; pairingCode = null; pairingAt = null; console.log('CONNECTED as', sock.user?.id); }
-    if (u.connection === 'close') {
-      connected = false;
-      const code = u.lastDisconnect?.error?.output?.statusCode;
-      console.log('CLOSED code', code);
-      if (code === DisconnectReason.loggedOut) {
-        console.log('Logged out — session saaf karke dobara pairing lagegi');
-        if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
+    const { version } = await fetchLatestBaileysVersion();
+    console.log(new Date().toISOString(), 'WA version', version.join('.'), 'registered:', state.creds.registered, 'db:', !!pool, 'waPhoneLast4:', waPhone.slice(-4) || null);
+    const mySock = makeWASocket({
+      version,
+      auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
+      logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
+      browser: Browsers.ubuntu('Chrome'),
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+    });
+    sock = mySock;
+    sockStartedAt = Date.now();
+    mySock.ev.on('creds.update', saveCreds);
+    mySock.ev.on('connection.update', async (u) => {
+      if (mySeq !== sockSeq) return; // purana socket, ignore
+      if (u.qr) qrSeen = true; // code sirf maangne par banta hai, har QR par nahi (churn se code bekaar hota hai)
+      if (u.isNewLogin) console.log('PAIRING_ATTEMPT new login');
+      if (u.connection === 'open') { connected = true; pairingCode = null; pairingAt = null; console.log('CONNECTED as', mySock.user?.id); }
+      if (u.connection === 'close') {
+        connected = false;
+        // Band socket ka code bekaar hai — cache se kabhi mat do
         pairingCode = null; pairingAt = null; qrSeen = false;
-        setTimeout(startWhatsApp, 3000);
-      } else {
-        setTimeout(startWhatsApp, 2000); // restartRequired / network — session DB me hai, login bana rahega
+        const code = u.lastDisconnect?.error?.output?.statusCode;
+        console.log('CLOSED code', code, 'socket umar sec:', Math.round(socketAgeMs() / 1000));
+        if (code === DisconnectReason.loggedOut) {
+          console.log('Logged out — session saaf karke dobara pairing lagegi');
+          if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
+        }
+        setTimeout(() => { if (mySeq === sockSeq) startWhatsApp(); }, 2000);
       }
-    }
-  });
+    });
+  } finally { starting = false; }
 }
 
 // ---------- HTTP API ----------
@@ -154,7 +187,7 @@ function pairCodeRateLimited(req) {
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString() });
+  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt });
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
   // 2 minute me expire ho jata hai, aur connected hone ke baad ye rasta band hai.
   if (url.pathname === '/pair-code' && req.method === 'GET') {
@@ -163,7 +196,7 @@ const server = http.createServer(async (req, res) => {
     const code = await ensurePairingCode();
     if (!code) return send(res, 503, { connected: false, pairingCode: null, error: 'code taiyaar nahi, kuch second baad phir' });
     const expiresAt = new Date(new Date(pairingAt).getTime() + PAIR_CODE_TTL_MS).toISOString();
-    return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)) });
+    return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: Math.round(socketAgeMs() / 1000) });
   }
   if (!API_KEY || req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'unauthorized' });
   let body = {};
