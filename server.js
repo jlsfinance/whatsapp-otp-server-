@@ -4,7 +4,7 @@ const http = require('http');
 const pino = require('pino');
 const { Pool } = require('pg');
 const {
-  default: makeWASocket, fetchLatestBaileysVersion, Browsers,
+  default: makeWASocket, fetchLatestWaWebVersion, Browsers,
   DisconnectReason, initAuthCreds, BufferJSON, proto, makeCacheableSignalKeyStore,
 } = require('@whiskeysockets/baileys');
 
@@ -81,7 +81,7 @@ async function ensurePairingCode() {
       if (sock !== mySock) { console.log('PAIRING_ERROR socket beech me badal gaya'); return null; }
       pairingCode = code?.match(/.{1,4}/g)?.join('-') || code;
       pairingAt = new Date().toISOString();
-      console.log('PAIRING_CODE taiyaar hai (GET /pair-code), socket umar sec:', Math.round(socketAgeMs() / 1000));
+      console.log(new Date().toISOString(), 'PAIRING_CODE taiyaar hai, companion_hello WA ne accept kiya, socket umar sec:', Math.round(socketAgeMs() / 1000));
       return pairingCode;
     } catch (e) { lastPairingError = e.message; console.log('PAIRING_ERROR', e.message); return null; }
     finally { pairingPromise = null; }
@@ -223,8 +223,29 @@ async function usePostgresAuthState() {
 }
 
 // ---------- WhatsApp ----------
-async function startWhatsApp(forceFresh = false) {
-  if (starting) { for (let i = 0; i < 40 && starting; i++) await sleep(500); if (!forceFresh) return; }
+// WA Web version ek baar lao, cache karo. Pehle har socket start par
+// fetchLatestBaileysVersion chalta tha jo 50+ second atak sakta tha, aur
+// purana version pairing par "couldn't link device" deta hai.
+let cachedWaVersion = null, cachedWaVersionAt = 0;
+async function waVersion() {
+  if (cachedWaVersion && Date.now() - cachedWaVersionAt < 6 * 60 * 60 * 1000) return cachedWaVersion;
+  try {
+    const r = await Promise.race([fetchLatestWaWebVersion(), sleep(8000).then(() => null)]);
+    if (r && r.version) { cachedWaVersion = r.version; cachedWaVersionAt = Date.now(); }
+  } catch (e) { console.log('WA version fetch fail, bundled version chalega:', e.message); }
+  return cachedWaVersion; // null ho to Baileys ka bundled version
+}
+// Socket start hamesha ek ke baad ek. Pehle forceFresh start purane start ke
+// beech me ghus jata tha: do socket ek hi creds se WA se jud jate the, dusra
+// pehle ko band hi nahi kar pata tha, aur phone pairing code reject kar deta
+// tha ("couldn't link device") — local test me do socket bante pakde gaye.
+let startChain = Promise.resolve();
+function startWhatsApp(forceFresh = false) {
+  const run = startChain.then(() => doStartWhatsApp(forceFresh), () => doStartWhatsApp(forceFresh));
+  startChain = run.catch(() => {});
+  return run;
+}
+async function doStartWhatsApp(forceFresh = false) {
   starting = true;
   try {
     const mySeq = ++sockSeq;
@@ -241,15 +262,16 @@ async function startWhatsApp(forceFresh = false) {
     // write deploy me reh gayi to agla start linked session hi uda deta tha.
     // Adhure creds hon to Baileys login try karega; asal logout (401) par hi
     // neeche close handler saaf karta hai, backup ke saath.
-    const { version } = await fetchLatestBaileysVersion();
-    console.log(new Date().toISOString(), 'WA version', version.join('.'), 'registered:', state.creds.registered, 'db:', !!pool, 'waPhoneLast4:', waPhone.slice(-4) || null);
+    const version = await waVersion();
+    console.log(new Date().toISOString(), 'WA version', version ? version.join('.') : 'bundled', 'registered:', state.creds.registered, 'db:', !!pool, 'waPhoneLast4:', waPhone.slice(-4) || null);
     const mySock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })) },
       logger: pino({ level: process.env.LOG_LEVEL || 'warn' }),
       browser: Browsers.ubuntu('Chrome'),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
+      qrTimeout: 90000, // pairing code ko poori khidki mile, socket jaldi na mare
     });
     sock = mySock; credsRegistered = !!state.creds.registered;
     sockStartedAt = Date.now();
@@ -377,7 +399,7 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ ok:true }));
   }
   if (url.pathname === '/health') {
-    if (!isAdmin(req)) return send(res, 200, { ok: true }); // bina login sirf itna, detail nahi
+    if (!isAdmin(req)) return send(res, 200, { ok: true, build: 'pairfix-20261223-2' }); // bina login sirf itna, detail nahi
     return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
   }
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
