@@ -17,7 +17,9 @@ const PAIR_CODE_TTL_MS = 2 * 60 * 1000; // pairing code sirf 2 minute valid
 const SOCKET_MAX_AGE_FOR_PAIR_MS = 45 * 1000;
 let sock = null, connected = false, qrSeen = false, pairingCode = null, pairingAt = null;
 let sockStartedAt = 0, sockSeq = 0, starting = false, lastCloseCode = null, lastQrAt = null, credsRegistered = false, lastPairingError = null;
-let pairingPromise = null; // ek samay par ek hi code bane, warna pehla code bekaar ho jayega
+let pairingPromise = null;
+let waPhoneOverride = null;
+function currentWaPhone(){ return String(waPhoneOverride || process.env.WA_PHONE || '').replace(/\D/g,''); } // ek samay par ek hi code bane, warna pehla code bekaar ho jayega
 
 function pairingAgeMs() {
   return pairingAt ? Date.now() - new Date(pairingAt).getTime() : Infinity;
@@ -36,7 +38,7 @@ async function ensurePairingCode() {
   if (connected) { pairingCode = null; pairingAt = null; return null; }
   const fresh = freshPairingCode();
   if (fresh) return fresh;
-  if (!process.env.WA_PHONE || process.env.WA_DISABLED === '1') return null;
+  if (!currentWaPhone() || process.env.WA_DISABLED === '1') return null;
   if (pairingPromise) return pairingPromise;
   pairingPromise = (async () => {
     try {
@@ -52,7 +54,7 @@ async function ensurePairingCode() {
       if (connected) return null;
       if (!sock || !qrSeen) { console.log('PAIRING_ERROR socket taiyaar nahi'); return null; }
       const mySock = sock;
-      const code = await mySock.requestPairingCode(process.env.WA_PHONE.replace(/\D/g, ''));
+      const code = await mySock.requestPairingCode(currentWaPhone());
       if (sock !== mySock) { console.log('PAIRING_ERROR socket beech me badal gaya'); return null; }
       pairingCode = code?.match(/.{1,4}/g)?.join('-') || code;
       pairingAt = new Date().toISOString();
@@ -87,6 +89,17 @@ async function kvDel(key) {
   await pool.query('DELETE FROM wa_auth WHERE key=$1', [key]);
 }
 
+async function loadWaPhoneOverride(){
+  try{
+    if(pool){ await pool.query('CREATE TABLE IF NOT EXISTS wa_settings(key TEXT PRIMARY KEY, value TEXT)'); const r=await pool.query("SELECT value FROM wa_settings WHERE key='wa_phone'"); if(r.rows.length) waPhoneOverride=r.rows[0].value; }
+    else if(mem.has('__wa_phone')) waPhoneOverride=mem.get('__wa_phone');
+  }catch(e){ console.log('settings load fail', e.message); }
+}
+async function saveWaPhoneOverride(phone){
+  waPhoneOverride=phone;
+  if(pool){ await pool.query('CREATE TABLE IF NOT EXISTS wa_settings(key TEXT PRIMARY KEY, value TEXT)'); await pool.query("INSERT INTO wa_settings(key,value) VALUES('wa_phone',$1) ON CONFLICT(key) DO UPDATE SET value=$1",[phone]); }
+  else mem.set('__wa_phone', phone);
+}
 async function usePostgresAuthState() {
   if (pool) await pool.query(
     'CREATE TABLE IF NOT EXISTS wa_auth(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())');
@@ -130,7 +143,7 @@ async function startWhatsApp(forceFresh = false) {
     // Pairing aadhi reh gayi ho to creds.me/pairingCode DB me save ho jate hain.
     // Agla socket unhi se login ki koshish karta hai, QR aata hi nahi aur code
     // link nahi hota. Registered na ho to har start par taaze creds lo.
-    const waPhone = (process.env.WA_PHONE || '').replace(/\D/g, '');
+    const waPhone = currentWaPhone();
     const mePhone = (state.creds.me?.id || '').split('@')[0].split(':')[0];
     if (!state.creds.registered && (mePhone || state.creds.pairingCode)) {
       console.log('Unregistered purane creds saaf kiye (meLast4:', mePhone.slice(-4) || null, ')');
@@ -187,9 +200,50 @@ function pairCodeRateLimited(req) {
   if (pairCodeHits.size > 1000) pairCodeHits.clear();
   return hits.length > 120;
 }
+
+const ADMIN_HTML = `<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Syncora WhatsApp</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0b141a;color:#e9edef}
+.wrap{max-width:560px;margin:auto;padding:20px 16px 40px}h1{font-size:26px;margin:8px 0 4px}.sub{color:#8696a0;margin-bottom:18px}
+.card{background:#111b21;border:1px solid #222d34;border-radius:18px;padding:18px;margin:14px 0}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:#f15c6d;margin-right:8px}.on{background:#00a884}
+.big{font-size:22px;font-weight:700}.muted{color:#8696a0;font-size:14px;line-height:1.5}
+input{width:100%;padding:14px;border-radius:12px;border:1px solid #2a3942;background:#202c33;color:#fff;font-size:17px;margin:8px 0}
+button{width:100%;padding:15px;border:0;border-radius:12px;background:#00a884;color:#fff;font-size:17px;font-weight:700;margin:8px 0;cursor:pointer}
+button.alt{background:#202c33;color:#e9edef}.code{font-size:38px;letter-spacing:3px;font-weight:800;text-align:center;padding:16px;background:#202c33;border-radius:14px;margin:12px 0}
+.msg{white-space:pre-wrap;color:#aebac1;font-size:14px;line-height:1.5}label{font-size:14px;color:#aebac1}
+</style></head><body><div class="wrap">
+<h1>Syncora WhatsApp</h1><div class="sub">OTP bhejne wala number yahi se sambhalo</div>
+<div class="card"><div class="big"><span id="dot" class="dot"></span><span id="status">Check ho raha hai…</span></div>
+<p class="muted" id="detail"></p><button class="alt" onclick="refresh()">Phir check karo</button></div>
+<div class="card"><div class="big">Pairing code</div><p class="muted">Phone me WhatsApp → Linked Devices → Link a Device → “Link with phone number instead” kholo, phir ye code daalo. Code 2 minute valid hai.</p>
+<div class="code" id="code">— — — —</div><button onclick="pair()">Naya pairing code nikalo</button><p class="msg" id="pairMsg"></p></div>
+<div class="card"><div class="big">Admin key</div><p class="muted">Number badalne aur test message ke liye Render wali API key ek baar daalo. Ye sirf is phone/browser me save hogi.</p>
+<input id="key" type="password" placeholder="API key" autocomplete="off"><button class="alt" onclick="saveKey()">Key save karo</button></div>
+<div class="card"><div class="big">Number badlo</div><label>Naya WhatsApp number (10 ank)</label><input id="newPhone" inputmode="numeric" placeholder="9876543210">
+<button onclick="changePhone()">Number badal do</button><p class="msg" id="phoneMsg"></p></div>
+<div class="card"><div class="big">Test message</div><label>Kis number par bhejna hai</label><input id="testPhone" inputmode="numeric" placeholder="9876543210">
+<label>Message</label><input id="testText" value="Syncora WhatsApp test message hai">
+<button onclick="testMsg()">Test message bhejo</button><p class="msg" id="testMsg"></p></div>
+<div class="card"><button class="alt" onclick="restart()">Server restart karo</button><p class="msg" id="restartMsg"></p></div>
+</div><script>
+const $=id=>document.getElementById(id);
+$('key').value=localStorage.getItem('wa_api_key')||'';
+function key(){return $('key').value.trim()}
+function saveKey(){localStorage.setItem('wa_api_key',key());alert('Key save ho gayi')}
+async function api(path,opts={}){opts.headers={...(opts.headers||{}),'x-api-key':key(),'Content-Type':'application/json'};const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||('Error '+r.status));return j}
+async function refresh(){try{const j=await (await fetch('/health')).json();$('dot').className='dot'+(j.connected?' on':'');$('status').textContent=j.connected?'WhatsApp juda hai':'WhatsApp juda nahi hai';$('detail').textContent='Number ke aakhiri 4 ank: '+(j.waPhoneLast4||'—')+' · Server chalu hai';}catch(e){$('status').textContent='Server jawab nahi de raha';$('detail').textContent=e.message}}
+async function pair(){$('pairMsg').textContent='Code ban raha hai, ruko…';try{const r=await fetch('/pair-code');const j=await r.json();if(j.connected){$('code').textContent='JUDA HAI';$('pairMsg').textContent='WhatsApp pehle se juda hai.'}else if(j.pairingCode){$('code').textContent=j.pairingCode;$('pairMsg').textContent='Abhi phone me daalo. '+(j.validForSeconds||120)+' second bache hain.'}else{$('pairMsg').textContent=j.error||'Code nahi bana, phir try karo'}}catch(e){$('pairMsg').textContent=e.message}refresh()}
+async function changePhone(){if(!key())return alert('Pehle admin key daalo');if(!confirm('Number badalne par purana WhatsApp login hat jayega. Pakka?'))return;try{const j=await api('/admin/phone',{method:'POST',body:JSON.stringify({phone:$('newPhone').value})});$('phoneMsg').textContent='Ho gaya. Naya number: '+j.waPhone+'. Ab pairing code nikalo.';setTimeout(refresh,3000)}catch(e){$('phoneMsg').textContent=e.message}}
+async function testMsg(){if(!key())return alert('Pehle admin key daalo');try{let p=$('testPhone').value.replace(/\\D/g,'');if(p.length===10)p='91'+p;await api('/send',{method:'POST',body:JSON.stringify({phone:p,text:$('testText').value})});$('testMsg').textContent='Message bhej diya.'}catch(e){$('testMsg').textContent=e.message}}
+async function restart(){if(!key())return alert('Pehle admin key daalo');try{await api('/admin/restart',{method:'POST',body:'{}'});$('restartMsg').textContent='Restart ho raha hai, 10 second baad check karo.';setTimeout(refresh,10000)}catch(e){$('restartMsg').textContent=e.message}}
+refresh();setInterval(refresh,15000);
+</script></body></html>`;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
+  if ((url.pathname === '/' || url.pathname === '/admin') && req.method === 'GET') { res.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}); return res.end(ADMIN_HTML); }
+  if (url.pathname === '/health') return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
   // 2 minute me expire ho jata hai, aur connected hone ke baad ye rasta band hai.
   if (url.pathname === '/pair-code' && req.method === 'GET') {
@@ -198,7 +252,7 @@ const server = http.createServer(async (req, res) => {
     const code = await ensurePairingCode();
     if (!code) return send(res, 503, { connected: false, pairingCode: null, error: 'code taiyaar nahi, kuch second baad phir' });
     const expiresAt = new Date(new Date(pairingAt).getTime() + PAIR_CODE_TTL_MS).toISOString();
-    return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)), waPhoneLast4: (process.env.WA_PHONE || '').replace(/\D/g, '').slice(-4) || null, socketAgeSec: Math.round(socketAgeMs() / 1000) });
+    return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: Math.round(socketAgeMs() / 1000) });
   }
   if (!API_KEY || req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'unauthorized' });
   let body = {};
@@ -207,6 +261,18 @@ const server = http.createServer(async (req, res) => {
     try { body = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { return send(res, 400, { error: 'bad json' }); }
   }
   try {
+    if (url.pathname === '/admin/status') return send(res, 200, { connected, waPhone: currentWaPhone(), waPhoneLast4: currentWaPhone().slice(-4)||null, db: !!pool, qrSeen, lastCloseCode, credsRegistered, socketAgeSec: sockStartedAt?Math.round(socketAgeMs()/1000):null, at:new Date().toISOString() });
+    if (url.pathname === '/admin/phone' && req.method === 'POST') {
+      let phone = String(body.phone || '').replace(/\D/g, '');
+      if (phone.length===10) phone='91'+phone;
+      if (!/^\d{11,15}$/.test(phone)) return send(res, 400, { error: 'Sahi number daalo, 10 ank wala' });
+      await saveWaPhoneOverride(phone);
+      connected=false; pairingCode=null; pairingAt=null;
+      if (pool) await pool.query('DELETE FROM wa_auth'); else { const keep=mem.get('__wa_phone'); mem.clear(); if(keep) mem.set('__wa_phone',keep); }
+      if(process.env.WA_DISABLED!=='1') setTimeout(()=>startWhatsApp(true).catch(e=>console.log('restart fail',e.message)), 300);
+      return send(res, 200, { ok:true, waPhone: phone, note:'Number badal gaya. Ab naya pairing code nikalo.' });
+    }
+    if (url.pathname === '/admin/restart' && req.method === 'POST') { if(process.env.WA_DISABLED!=='1') setTimeout(()=>startWhatsApp(true).catch(e=>console.log('restart fail',e.message)),300); return send(res,200,{ok:true}); }
     if (url.pathname === '/status') return send(res, 200, { connected, user: sock?.user?.id || null, db: !!pool });
     if (url.pathname === '/pair-status') return send(res, 200, { connected, pairingCode: freshPairingCode(), pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
     if (url.pathname === '/pair' && req.method === 'POST') {
@@ -232,7 +298,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => console.log('HTTP chalu port', PORT));
-if (process.env.WA_DISABLED !== '1') startWhatsApp().catch(e => { console.error('FATAL', e); process.exit(1); });
+loadWaPhoneOverride().finally(()=>{ if (process.env.WA_DISABLED !== '1') startWhatsApp().catch(e => { console.error('FATAL', e); process.exit(1); }); });
 
 // ---------- Keep-alive ping (har 10 minute) ----------
 // Render free 15 minute me so jata hai. SELF_PING_URL = apna public URL, maslan https://wa-otp.onrender.com/health
