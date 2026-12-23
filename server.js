@@ -80,17 +80,47 @@ async function kvGet(key) {
   const r = await pool.query('SELECT value FROM wa_auth WHERE key=$1', [key]);
   return r.rows.length ? JSON.parse(r.rows[0].value, BufferJSON.reviver) : null;
 }
-async function kvSet(key, value) {
+// Saari DB writes ek queue se, kram me. Pehle saveCreds fire-and-forget tha:
+// deploy/restart par aakhiri (registered) creds DB tak pahunche hi nahi, aur
+// purani write nayi ko overwrite bhi kar sakti thi — session ud jata tha.
+let writeQueue = Promise.resolve();
+function enqueueWrite(fn) {
+  const run = writeQueue.then(fn, fn);
+  writeQueue = run.catch(() => {});
+  return run;
+}
+async function kvSetRaw(key, value) {
   const s = JSON.stringify(value, BufferJSON.replacer);
   if (!pool) { mem.set(key, s); return; }
-  await pool.query(
-    'INSERT INTO wa_auth(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=$2, updated_at=now()',
-    [key, s]);
+  let lastErr;
+  for (let i = 0; i < 3; i++) {
+    try {
+      await pool.query(
+        'INSERT INTO wa_auth(key,value,updated_at) VALUES($1,$2,now()) ON CONFLICT(key) DO UPDATE SET value=$2, updated_at=now()',
+        [key, s]);
+      return;
+    } catch (e) { lastErr = e; await sleep(500 * (i + 1)); }
+  }
+  console.log('KV_SAVE_FAIL', key, lastErr && lastErr.message);
+  throw lastErr;
 }
-async function kvDel(key) {
-  if (!pool) { mem.delete(key); return; }
-  await pool.query('DELETE FROM wa_auth WHERE key=$1', [key]);
+function kvSet(key, value) { return enqueueWrite(() => kvSetRaw(key, value)); }
+function kvDel(key) {
+  return enqueueWrite(async () => {
+    if (!pool) { mem.delete(key); return; }
+    await pool.query('DELETE FROM wa_auth WHERE key=$1', [key]);
+  });
 }
+async function flushWrites() { try { await writeQueue; } catch {} }
+// Deploy par Render SIGTERM bhejta hai: pending creds pehle DB me, phir band.
+let shuttingDown = false;
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, async () => {
+  if (shuttingDown) return; shuttingDown = true;
+  console.log(sig, 'mila, pending writes flush ho rahe hain');
+  await Promise.race([flushWrites(), sleep(8000)]);
+  try { if (pool) await pool.end(); } catch {}
+  process.exit(0);
+});
 
 async function loadWaPhoneOverride(){
   try{
@@ -106,7 +136,15 @@ async function saveWaPhoneOverride(phone){
 async function usePostgresAuthState() {
   if (pool) await pool.query(
     'CREATE TABLE IF NOT EXISTS wa_auth(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())');
-  const creds = (await kvGet('creds')) || initAuthCreds();
+  let creds = (await kvGet('creds')) || initAuthCreds();
+  if (!creds.registered) {
+    const backup = await kvGet('creds-backup').catch(() => null);
+    if (backup && backup.registered && backup.me) {
+      console.log('Registered creds backup se restore kiye');
+      creds = backup;
+      await kvSet('creds', creds);
+    }
+  }
   return {
     state: {
       creds,
@@ -130,7 +168,12 @@ async function usePostgresAuthState() {
         },
       },
     },
-    saveCreds: () => kvSet('creds', creds),
+    saveCreds: async () => {
+      await kvSet('creds', creds);
+      // Registered session ki alag copy: main creds kabhi kharab/adhure ho
+      // jayein to yahi se wapas aayega, dobara pairing nahi lagegi.
+      if (creds.registered && creds.me) await kvSet('creds-backup', creds);
+    },
   };
 }
 
@@ -147,12 +190,11 @@ async function startWhatsApp(forceFresh = false) {
     // Agla socket unhi se login ki koshish karta hai, QR aata hi nahi aur code
     // link nahi hota. Registered na ho to har start par taaze creds lo.
     const waPhone = currentWaPhone();
-    const mePhone = (state.creds.me?.id || '').split('@')[0].split(':')[0];
-    if (!state.creds.registered && (mePhone || state.creds.pairingCode)) {
-      console.log('Unregistered purane creds saaf kiye (meLast4:', mePhone.slice(-4) || null, ')');
-      if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
-      ({ state, saveCreds } = await usePostgresAuthState());
-    }
+    // YAHAN SESSION KABHI SAAF MAT KARO. Pehle unregistered creds dekh kar
+    // poora wa_auth delete ho jata tha: pairing ke baad registered=true wali
+    // write deploy me reh gayi to agla start linked session hi uda deta tha.
+    // Adhure creds hon to Baileys login try karega; asal logout (401) par hi
+    // neeche close handler saaf karta hai, backup ke saath.
     const { version } = await fetchLatestBaileysVersion();
     console.log(new Date().toISOString(), 'WA version', version.join('.'), 'registered:', state.creds.registered, 'db:', !!pool, 'waPhoneLast4:', waPhone.slice(-4) || null);
     const mySock = makeWASocket({
@@ -170,7 +212,12 @@ async function startWhatsApp(forceFresh = false) {
       if (mySeq !== sockSeq) return; // purana socket, ignore
       if (u.qr) { qrSeen = true; lastQrAt = new Date().toISOString(); } // code sirf maangne par banta hai, har QR par nahi (churn se code bekaar hota hai)
       if (u.isNewLogin) console.log('PAIRING_ATTEMPT new login');
-      if (u.connection === 'open') { connected = true; pairingCode = null; pairingAt = null; console.log('CONNECTED as', mySock.user?.id); }
+      if (u.connection === 'open') {
+        connected = true; pairingCode = null; pairingAt = null;
+        credsRegistered = !!state.creds.registered;
+        console.log('CONNECTED as', mySock.user?.id, 'registered:', credsRegistered);
+        saveCreds().then(() => console.log('Creds DB me pakka save')).catch(e => console.log('Creds save fail', e.message));
+      }
       if (u.connection === 'close') {
         connected = false;
         // Band socket ka code bekaar hai — cache se kabhi mat do
@@ -178,8 +225,13 @@ async function startWhatsApp(forceFresh = false) {
         const code = u.lastDisconnect?.error?.output?.statusCode; lastCloseCode = code || null;
         console.log('CLOSED code', code, 'socket umar sec:', Math.round(socketAgeMs() / 1000));
         if (code === DisconnectReason.loggedOut) {
-          console.log('Logged out — session saaf karke dobara pairing lagegi');
-          if (pool) await pool.query('DELETE FROM wa_auth'); else mem.clear();
+          console.log('Logged out — purana session backup me rakh kar saaf, dobara pairing lagegi');
+          await flushWrites();
+          if (pool) {
+            await pool.query('CREATE TABLE IF NOT EXISTS wa_auth_backup(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())').catch(() => {});
+            await pool.query('INSERT INTO wa_auth_backup SELECT key,value,now() FROM wa_auth ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()').catch(() => {});
+            await pool.query('DELETE FROM wa_auth');
+          } else mem.clear();
         }
         setTimeout(() => { if (mySeq === sockSeq) startWhatsApp(); }, 2000);
       }
