@@ -403,7 +403,7 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ ok:true }));
   }
   if (url.pathname === '/health') {
-    if (!isAdmin(req)) return send(res, 200, { ok: true, build: 'pairfix-20261223-3' }); // bina login sirf itna, detail nahi
+    if (!isAdmin(req)) return send(res, 200, { ok: true, connected, build: 'health-connected-20261224' }); // bina login sirf itna: server chalu + WhatsApp juda hai ya nahi, number/key/session bilkul nahi
     return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
   }
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
