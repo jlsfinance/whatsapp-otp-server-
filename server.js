@@ -57,6 +57,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 // Code WA_PHONE wale number se bandha hota hai — use sirf usi number ka WhatsApp accept kar sakta hai,
 // isliye /pair-code bina API key ke dena surakshit hai. Connected hote hi ye band ho jata hai.
 async function ensurePairingCode(phone) {
+  // Production (Render) par DATABASE_URL na ho to pairing bilkul mat karo:
+  // session sirf memory me rahega aur agle restart/deploy par ud jayega.
+  // 24 Dec 2026 ko yahi hua tha — pairing "save" hua, deploy par session gaya.
+  if (!pool && process.env.RENDER) { lastPairingError = 'DATABASE_URL set nahi hai, session save nahi hoga. Pehle Render env me DATABASE_URL daalo, phir pairing karo.'; console.log('PAIRING_ROKA', lastPairingError); return null; }
   if (phone && phone !== currentWaPhone()) { await saveWaPhoneOverride(phone); connected=false; pairingCode=null; pairingAt=null; authGeneration++; await kvDeleteAll(false); if (sock) { try{sock.end(undefined)}catch{} } }
   if (connected) { pairingCode = null; pairingAt = null; return null; }
   const fresh = freshPairingCode();
@@ -95,6 +99,7 @@ const pool = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 3 })
   : null;
 const mem = new Map(); // sirf local synthetic test ke liye, DATABASE_URL na ho tab
+if (!pool) console.log('CHETAAVNI: DATABASE_URL set nahi hai — session sirf memory me rahega, restart/deploy par pairing ud jayegi. Production me pairing roki gayi hai.');
 
 async function kvGet(key) {
   if (!pool) return mem.has(key) ? JSON.parse(mem.get(key), BufferJSON.reviver) : null;
@@ -285,7 +290,7 @@ async function doStartWhatsApp(forceFresh = false) {
         connected = true; pairingCode = null; pairingAt = null;
         credsRegistered = !!state.creds.registered;
         console.log('CONNECTED as', mySock.user?.id, 'registered:', credsRegistered);
-        saveCreds().then(() => console.log('Creds DB me pakka save')).catch(e => console.log('Creds save fail', e.message));
+        saveCreds().then(() => console.log(pool ? 'Creds DB me pakka save' : 'CHETAAVNI: creds sirf memory me save hue, DATABASE_URL nahi hai — restart par session udega')).catch(e => console.log('Creds save fail', e.message));
       }
       if (u.connection === 'close') {
         connected = false;
@@ -403,8 +408,8 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ ok:true }));
   }
   if (url.pathname === '/health') {
-    if (!isAdmin(req)) return send(res, 200, { ok: true, connected, build: 'health-connected-20261224' }); // bina login sirf itna: server chalu + WhatsApp juda hai ya nahi, number/key/session bilkul nahi
-    return send(res, 200, { ok: true, connected, at: new Date().toISOString(), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
+    if (!isAdmin(req)) return send(res, 200, { ok: true, connected, db: !!pool, build: 'db-guard-20261224' }); // bina login sirf itna: server chalu + WhatsApp juda hai ya nahi + session DB hai ya nahi, number/key/session bilkul nahi
+    return send(res, 200, { ok: true, connected, db: !!pool, at: new Date().toISOString(), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: sockStartedAt ? Math.round(socketAgeMs() / 1000) : null, pairingAt, qrSeen, lastQrAt, lastCloseCode, credsRegistered, lastPairingError });
   }
   // Pairing code bina API key: code sirf WA_PHONE wale WhatsApp me daalne se kaam karta hai,
   // 2 minute me expire ho jata hai, aur connected hone ke baad ye rasta band hai.
@@ -415,7 +420,7 @@ const server = http.createServer(async (req, res) => {
     let pairPhone = '';
     if (req.method === 'POST') { const chunks=[]; for await (const c of req) chunks.push(c); try { pairPhone = String(JSON.parse(Buffer.concat(chunks).toString()||'{}').phone||'').replace(/\D/g,''); } catch {} if (pairPhone.length===10) pairPhone='91'+pairPhone; if (pairPhone && !/^\d{11,15}$/.test(pairPhone)) return send(res,400,{error:'Sahi number daalo, 10 ank wala'}); }
     const code = await ensurePairingCode(pairPhone || undefined);
-    if (!code) return send(res, 503, { connected: false, pairingCode: null, error: 'code taiyaar nahi, kuch second baad phir' });
+    if (!code) return send(res, 503, { connected: false, pairingCode: null, error: (!pool && process.env.RENDER) ? lastPairingError : 'code taiyaar nahi, kuch second baad phir' });
     const expiresAt = new Date(new Date(pairingAt).getTime() + PAIR_CODE_TTL_MS).toISOString();
     return send(res, 200, { connected: false, pairingCode: code, pairingAt, expiresAt, validForSeconds: Math.max(0, Math.round((PAIR_CODE_TTL_MS - pairingAgeMs()) / 1000)), waPhoneLast4: currentWaPhone().slice(-4) || null, socketAgeSec: Math.round(socketAgeMs() / 1000) });
   }
@@ -462,8 +467,11 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { return send(res, 500, { error: e.message }); }
 });
 
-server.listen(PORT, () => console.log('HTTP chalu port', PORT));
-loadWaPhoneOverride().finally(()=>{ if (process.env.WA_DISABLED !== '1') startWhatsApp().catch(e => { console.error('FATAL', e); process.exit(1); }); });
+if (require.main === module) {
+  server.listen(PORT, () => console.log('HTTP chalu port', PORT));
+  loadWaPhoneOverride().finally(()=>{ if (process.env.WA_DISABLED !== '1') startWhatsApp().catch(e => { console.error('FATAL', e); process.exit(1); }); });
+}
+module.exports = { usePostgresAuthState, kvGet, kvSet, flushWrites, ensurePairingCode, getPool: () => pool };
 
 // ---------- Keep-alive ping (har 10 minute) ----------
 // Render free 15 minute me so jata hai. SELF_PING_URL = apna public URL, maslan https://wa-otp.onrender.com/health
