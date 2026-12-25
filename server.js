@@ -324,6 +324,8 @@ function send(res, code, obj) {
 }
 // /pair-code par halki rate-limit: ek IP se minute me 120 se zyada nahi
 const pairCodeHits = new Map();
+const loginHits = new Map();
+function loginRateLimited(req){const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'').split(',')[0].trim();const now=Date.now();const hits=(loginHits.get(ip)||[]).filter(t=>now-t<15*60*1000);hits.push(now);loginHits.set(ip,hits);if(loginHits.size>1000)loginHits.clear();return hits.length>10;}
 function pairCodeRateLimited(req) {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   const now = Date.now();
@@ -368,8 +370,6 @@ button.alt{background:#202c33;color:#e9edef}.code{width:100%;font-family:ui-mono
 <button onclick="pair()">Code nikalo</button>
 <div class="code" id="code">---- ----</div><p class="msg" id="pairMsg"></p>
 <p class="muted">Code 2 minute valid hai. Ek baar code nikle to dobara button mat dabao — naya code purane ko bekaar kar deta hai. Agar “Couldn't link device” aaye to baar-baar try mat karo, 30–60 minute ruk kar ek hi koshish karo, warna WhatsApp kuch der ke liye rok laga deta hai.</p></div>
-<div class="card"><div class="big">Admin key</div><p class="muted">Number badalne aur test message ke liye Render wali API key ek baar daalo. Ye sirf is phone/browser me save hogi.</p>
-<input id="key" type="password" placeholder="API key" autocomplete="off"><button class="alt" onclick="saveKey()">Key save karo</button></div>
 <div class="card"><div class="big">Number badlo</div><label>Naya WhatsApp number (10 ank)</label><input id="newPhone" inputmode="numeric" placeholder="9876543210">
 <button onclick="changePhone()">Number badal do</button><p class="msg" id="phoneMsg"></p></div>
 <div class="card"><div class="big">Test message</div><label>Kis number par bhejna hai</label><input id="testPhone" inputmode="numeric" placeholder="9876543210">
@@ -378,15 +378,13 @@ button.alt{background:#202c33;color:#e9edef}.code{width:100%;font-family:ui-mono
 <div class="card"><button class="alt" onclick="restart()">Server restart karo</button><button class="alt" onclick="logout()">Logout karo</button><p class="msg" id="restartMsg"></p></div>
 </div><script>
 const $=id=>document.getElementById(id);
-$('key').value=localStorage.getItem('wa_api_key')||'';
-function key(){return $('key').value.trim()}
-function saveKey(){localStorage.setItem('wa_api_key',key());alert('Key save ho gayi')}
-async function api(path,opts={}){opts.headers={...(opts.headers||{}),'x-api-key':key(),'Content-Type':'application/json'};const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(r.status===401){location.reload();throw new Error('Login karo')}if(!r.ok)throw new Error(j.error||('Error '+r.status));return j}
+localStorage.removeItem('wa_api_key');
+async function api(path,opts={}){opts.headers={...(opts.headers||{}),'Content-Type':'application/json'};const r=await fetch(path,opts);const j=await r.json().catch(()=>({}));if(r.status===401){location.reload();throw new Error('Login karo')}if(!r.ok)throw new Error(j.error||('Error '+r.status));return j}
 async function refresh(){try{const j=await (await fetch('/health')).json();$('dot').className='dot'+(j.connected?' on':'');$('status').textContent=j.connected?'WhatsApp juda hai':'WhatsApp juda nahi hai';$('detail').textContent='Number ke aakhiri 4 ank: '+(j.waPhoneLast4||'—')+' · Server chalu hai';}catch(e){$('status').textContent='Server jawab nahi de raha';$('detail').textContent=e.message}}
 async function pair(){let p=$('pairPhone').value.replace(/\\D/g,'');if(p.length===10)p='91'+p;if(p.length<11)return $('pairMsg').textContent='Pehle sahi 10 ank ka number daalo.';$('pairMsg').textContent='Code ban raha hai, ruko…';try{const r=await fetch('/pair-code',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:p})});const j=await r.json();if(j.connected){$('code').textContent='JUDA HAI';$('pairMsg').textContent='WhatsApp pehle se juda hai.'}else if(j.pairingCode){$('code').textContent=j.pairingCode;$('pairMsg').textContent='Abhi phone me daalo. '+(j.validForSeconds||120)+' second bache hain.'}else{$('pairMsg').textContent=j.error||'Code nahi bana, phir try karo'}}catch(e){$('pairMsg').textContent=e.message}refresh()}
-async function changePhone(){if(!key())return alert('Pehle admin key daalo');if(!confirm('Number badalne par purana WhatsApp login hat jayega. Pakka?'))return;try{const j=await api('/admin/phone',{method:'POST',body:JSON.stringify({phone:$('newPhone').value})});$('phoneMsg').textContent='Ho gaya. Naya number: '+j.waPhone+'. Ab pairing code nikalo.';setTimeout(refresh,3000)}catch(e){$('phoneMsg').textContent=e.message}}
-async function testMsg(){if(!key())return alert('Pehle admin key daalo');try{let p=$('testPhone').value.replace(/\\D/g,'');if(p.length===10)p='91'+p;await api('/send',{method:'POST',body:JSON.stringify({phone:p,text:$('testText').value})});$('testMsg').textContent='Message bhej diya.'}catch(e){$('testMsg').textContent=e.message}}
-async function restart(){if(!key())return alert('Pehle admin key daalo');try{await api('/admin/restart',{method:'POST',body:'{}'});$('restartMsg').textContent='Restart ho raha hai, 10 second baad check karo.';setTimeout(refresh,10000)}catch(e){$('restartMsg').textContent=e.message}}
+async function changePhone(){if(!confirm('Number badalne par purana WhatsApp login hat jayega. Pakka?'))return;try{const j=await api('/admin/phone',{method:'POST',body:JSON.stringify({phone:$('newPhone').value})});$('phoneMsg').textContent='Ho gaya. Naya number: '+j.waPhone+'. Ab pairing code nikalo.';setTimeout(refresh,3000)}catch(e){$('phoneMsg').textContent=e.message}}
+async function testMsg(){try{let p=$('testPhone').value.replace(/\\D/g,'');if(p.length===10)p='91'+p;await api('/send',{method:'POST',body:JSON.stringify({phone:p,text:$('testText').value})});$('testMsg').textContent='Message bhej diya.'}catch(e){$('testMsg').textContent=e.message}}
+async function restart(){try{await api('/admin/restart',{method:'POST',body:'{}'});$('restartMsg').textContent='Restart ho raha hai, 10 second baad check karo.';setTimeout(refresh,10000)}catch(e){$('restartMsg').textContent=e.message}}
 async function logout(){await fetch('/logout',{method:'POST'});location.reload()}
 refresh();setInterval(refresh,15000);fetch('/admin/status').then(r=>r.json()).then(j=>{if(j.waPhone)$('pairPhone').value=j.waPhone.replace(/^91/,'')}).catch(()=>{});
 </script></body></html>`;
@@ -395,6 +393,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if ((url.pathname === '/' || url.pathname === '/admin') && req.method === 'GET') { res.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'}); return res.end(isAdmin(req) ? ADMIN_HTML : LOGIN_HTML); }
   if (url.pathname === '/login' && req.method === 'POST') {
+    if (loginRateLimited(req)) return send(res, 429, { error: 'bahut zyada koshish, 15 minute baad phir' });
     const chunks = []; for await (const c of req) chunks.push(c);
     let b = {}; try { b = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch {}
     const given = String(b.key || '');
